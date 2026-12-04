@@ -7,6 +7,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -23,6 +24,8 @@ struct Ctx;
 }
 
 namespace h3::text_encoder {
+
+void apply_pre_quant_scale(__nv_bfloat16* x, const __nv_bfloat16* scale, int rows, int cols, cudaStream_t stream);
 
 inline constexpr int hidden = 5120, layers = 50, q_heads = 64, kv_heads = 8, head_dim = 128, ffn = 25600;
 inline constexpr int qkv_rows = (q_heads + 2 * kv_heads) * head_dim;
@@ -45,7 +48,7 @@ inline constexpr int vision_pieces_w4 = 5;
 inline constexpr int w4_group = 32;
 inline constexpr int mlp_chunk = 4096;
 
-enum class WeightPrecision : std::uint8_t { int8, int4 };
+enum class WeightPrecision : std::uint8_t { int8, int4, nvfp4 };
 
 struct Host {
   std::unique_ptr<Pinned> region;
@@ -75,6 +78,18 @@ struct LayerW4 {
   const __nv_bfloat16 *ln1 = nullptr, *ln2 = nullptr, *q_norm = nullptr, *k_norm = nullptr;
 };
 
+template <std::size_t N>
+struct Nvfp4Projection {
+  std::array<linear::Weight, N> parts;
+};
+
+struct LayerNvfp4 {
+  Nvfp4Projection<3> qkv;
+  Nvfp4Projection<2> gate_up;
+  Nvfp4Projection<1> o, down;
+  const __nv_bfloat16 *ln1 = nullptr, *ln2 = nullptr, *q_norm = nullptr, *k_norm = nullptr;
+};
+
 struct VisionBlock {
   linear::Weight qkv, proj, fc1, fc2;
   const __nv_bfloat16 *norm1_w = nullptr, *norm1_b = nullptr, *norm2_w = nullptr, *norm2_b = nullptr;
@@ -92,10 +107,13 @@ struct Vision {
   Merger deepstack[3], merger;
 };
 
-Host load(const Safetensors& checkpoint);
+Host load(const Safetensors& checkpoint, WeightPrecision precision = WeightPrecision::int8);
 Host load_w4(const Safetensors& checkpoint, const std::filesystem::path& checkpoint_path = {});
 Layer layer_at(const std::byte* slot);
 LayerW4 layer_w4_at(const std::byte* slot);
+LayerNvfp4 layer_nvfp4_at(const std::byte* slot);
+std::size_t nvfp4_slot_bytes();
+std::vector<float> load_embedding_scales(const Safetensors& checkpoint, std::int64_t rows);
 Vision vision_at(std::span<const std::byte* const> slot_ptrs);
 Vision vision_at(const std::byte* v0, const std::byte* v1, const std::byte* v2);
 

@@ -10,6 +10,11 @@ namespace {
 constexpr int k_block_threads = 256;
 constexpr int k_vision_half_dim = vision_head_dim / 2;
 
+__global__ void scale_columns(__nv_bfloat162* x, const __nv_bfloat162* scale, std::size_t count, int cols) {
+  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < count) x[i] = __hmul2(x[i], scale[i % cols]);
+}
+
 template <Scatter Op>
 __global__ void scatter_rows(float* h, const __nv_bfloat16* features, const std::int32_t* rows) {
   const int i = blockIdx.x;
@@ -300,6 +305,15 @@ __global__ void widen_kernel(const __nv_bfloat16* src, float* dst, std::size_t v
   reinterpret_cast<float4*>(dst)[i] = make_float4(a.x, a.y, b.x, b.y);
 }
 
+}
+
+void apply_pre_quant_scale(__nv_bfloat16* x, const __nv_bfloat16* scale, int rows, int cols, cudaStream_t stream) {
+  if (!x || !scale || rows <= 0 || cols <= 0 || cols % 2 != 0)
+    throw std::invalid_argument("text encoder: invalid pre_quant_scale input");
+  const std::size_t pairs = std::size_t(rows) * (cols / 2);
+  scale_columns<<<blocks_for(pairs, k_block_threads), k_block_threads, 0, stream>>>(
+      reinterpret_cast<__nv_bfloat162*>(x), reinterpret_cast<const __nv_bfloat162*>(scale), pairs, cols / 2);
+  CUDA_CHECK(cudaGetLastError());
 }
 
 void scatter(Scatter op, float* h, const __nv_bfloat16* features, const std::int32_t* rows, int count,

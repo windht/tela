@@ -39,7 +39,7 @@ struct Options {
   bool is_cache = true;
   bool is_vae_encode_int8 = true;
   bool is_vae_decode_int4 = false;
-  bool is_text_int4 = false;
+  text_encoder::WeightPrecision text_precision = text_encoder::WeightPrecision::int8;
   bool is_preload_codecs = false;
   std::size_t vram_budget = 0;
   int window_frames = 0;

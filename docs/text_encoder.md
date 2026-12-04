@@ -3,6 +3,14 @@
 `engine::Prompt` for the prompt and the pictures it reads: Qwen3-VL-32B truncated to 50 layers, as the reference renders it
 (`comfy/text_encoders/minimax.py`, `qwen3vl.py`, `llama.py`, `qwen35.py`, `qwen_vl.py`; ComfyUI v0.45.0 989d93d0d).
 
+To use the [ComfyUI Qwen3-VL NVFP4 AWQ checkpoint](https://huggingface.co/Comfy-Org/MiniMax-H3/blob/main/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors), place it in `$TELA_MODELS/text_encoders` and add these options to a render command.
+
+```sh
+--text-encoder qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors --quant text=nvfp4
+```
+
+Tela streams the packed NVFP4 language weights and dequantizes them to BF16 for each projection. It applies the checkpoint's AWQ input scales, gathers the INT8 token embeddings by row, and uses the BF16 vision tower. This mode uses standard BF16 CUDA GEMMs and works independently of the DiT precision selection. The design and benchmarks below describe the default INT8 ConvRot encoder.
+
 ## 1. What the reference computes
 
 | piece | reference | sizes at crush 0.92 MP |

@@ -179,8 +179,10 @@ void apply_quant(Options& options, std::string_view value) {
     if (type == "int4" || type == "int8") { options.video_vae_decode = vae_int8_file; options.is_vae_decode_int4 = (type == "int4"); }
     else fail("quant", value, "vae-video-dec must be one of int8 int4");
   } else if (part == "text") {
-    if (type == "int8" || type == "int4") options.is_text_int4 = (type == "int4");
-    else fail("quant", value, "text must be one of int8 int4");
+    if (type == "int8") options.text_precision = text_encoder::WeightPrecision::int8;
+    else if (type == "int4") options.text_precision = text_encoder::WeightPrecision::int4;
+    else if (type == "nvfp4") options.text_precision = text_encoder::WeightPrecision::nvfp4;
+    else fail("quant", value, "text must be one of int8 int4 nvfp4");
   } else {
     fail("quant", value, "unknown part '" + part + "' (must be one of dit attn attn-dense attn-sparse vae-video-enc vae-video-dec text)");
   }

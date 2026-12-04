@@ -12,6 +12,7 @@
 #include "core/pinned_uploader.h"
 #include "core/safetensors.h"
 #include "kernels/norm/norm.h"
+#include "lora/lora.h"
 #include "models/qwen3vl/kernels/qwen3vl_kernels.h"
 #include "models/common/tokenizer.h"
 #include "models/qwen3vl/qwen3vl_tokens.h"
@@ -24,6 +25,7 @@
 #include <library_types.h>
 
 #include <algorithm>
+#include <array>
 #include <condition_variable>
 #include <cstring>
 #include <exception>
@@ -42,6 +44,7 @@ struct Encoder {
   std::filesystem::path checkpoint_path;
   std::size_t embed_offset_bytes = 0;
   std::size_t embed_vocab_rows = 0;
+  std::vector<float> embed_scales;
   Tokenizer tokenizer;
   Host host;
   std::size_t vram_budget = 0;
@@ -53,14 +56,17 @@ struct Encoder {
       : checkpoint_path(checkpoint), tokenizer(dir, h3_added_tokens()) {
     file.emplace(checkpoint);
     const TensorView& embed_view = file->at("model.embed_tokens.weight");
-    if (embed_view.dtype != Dtype::bf16 || embed_view.shape.size() != 2 || embed_view.shape[1] != hidden)
-      throw std::runtime_error("text encoder: model.embed_tokens.weight must be BF16 [*, " + std::to_string(hidden) +
-                               "], got " + std::string(dtype_name(embed_view.dtype)));
+    const auto embed_dtype = precision == WeightPrecision::nvfp4 ? Dtype::i8 : Dtype::bf16;
+    if (embed_view.dtype != embed_dtype || embed_view.shape.size() != 2 ||
+        embed_view.shape[0] <= 0 || embed_view.shape[1] != hidden)
+      throw std::runtime_error("text encoder: model.embed_tokens.weight must be " + std::string(dtype_name(embed_dtype)) +
+                               " [*, " + std::to_string(hidden) + "] for the selected text precision");
     const auto off = file->mapped().offset_of(embed_view.data, embed_view.bytes);
     if (!off) throw std::runtime_error("text encoder: model.embed_tokens.weight not backed by checkpoint file");
     embed_offset_bytes = *off;
     embed_vocab_rows = static_cast<std::size_t>(embed_view.shape[0]);
-    host = (precision == WeightPrecision::int4 ? load_w4(*file, checkpoint) : load(*file));
+    if (embed_dtype == Dtype::i8) embed_scales = load_embedding_scales(*file, embed_view.shape[0]);
+    host = (precision == WeightPrecision::int4 ? load_w4(*file, checkpoint) : load(*file, precision));
     if (host.region) file.reset();
   }
 };
@@ -261,12 +267,42 @@ void attend_lm(nn::Ctx& c, int kv_slot_index, int real_index, const __nv_bfloat1
   }
 }
 
-linear::Weight materialize_weight(nn::Ctx&, const linear::Weight& w) { return w; }
+nn::Linear lm_linear(nn::Ctx&, const linear::Weight& w) {
+  return {.w = w, .format = linear::Format::int8, .chunk_rows = 0};
+}
 
-linear::Weight materialize_weight(nn::Ctx& c, const W4Linear& w) {
+nn::Linear lm_linear(nn::Ctx& c, const W4Linear& w) {
   auto unpacked = c.alloc<std::int8_t>(w.rows, w.cols);
   if (!c.is_measuring()) unpack_w4_to_i8(w.codes, w.params, w.rows, w.cols, unpacked.data, c.stream);
-  return {.codes = unpacked.data, .scale = w.scale, .rows = w.rows, .cols = w.cols};
+  return lm_linear(c, linear::Weight{.codes = unpacked.data, .scale = w.scale, .rows = w.rows, .cols = w.cols});
+}
+
+template <std::size_t N>
+nn::Linear lm_linear(nn::Ctx& c, const Nvfp4Projection<N>& projection) {
+  const int cols = projection.parts.front().cols;
+  int rows = 0;
+  for (const auto& part : projection.parts) rows += part.rows;
+  auto unpacked = c.alloc<__nv_bfloat16>(rows, cols);
+  if (!c.is_measuring()) {
+    int begin = 0;
+    for (const auto& part : projection.parts) {
+      linear::nvfp4::dequantize_comfy_weight(part, unpacked.row(begin), c.stream);
+      begin += part.rows;
+    }
+  }
+  return {.w = {.codes = unpacked.data, .rows = rows, .cols = cols,
+                .smooth_scale = projection.parts.front().smooth_scale},
+          .format = linear::Format::bf16, .chunk_rows = 0};
+}
+
+void gate_up(nn::Ctx& c, const nn::Linear& proj, nn::Tensor<__nv_bfloat16> x, nn::Tensor<__nv_bfloat16> act) {
+  if (proj.format == linear::Format::bf16) {
+    const auto both = proj(c, x);
+    if (!c.is_measuring()) lora::swiglu_strip(both.data, 0, act.rows, act.cols, act.data, c.stream);
+    return;
+  }
+  const auto coded = proj.quantize(c, x);
+  if (!c.is_measuring()) linear::multiply_swiglu(proj.format, proj.path, coded.view(), proj.w, act.data, c.stream);
 }
 
 template <class LayerT>
@@ -281,7 +317,7 @@ void forward_lm_layer_impl(nn::Ctx& c, int index, const LayerT& w, const Rows& r
     auto attn = c.alloc<__nv_bfloat16>(r.rows, q_heads * head_dim);
     {
       auto sc = c.scope();
-      nn::Linear qkv_proj{.w = materialize_weight(c, w.qkv), .format = linear::Format::int8, .chunk_rows = 0};
+      const nn::Linear qkv_proj = lm_linear(c, w.qkv);
       for (int begin = 0; begin < r.rows; begin += a_step) {
         auto step = c.scope();
         const int n = std::min(a_step, r.rows - begin);
@@ -293,11 +329,14 @@ void forward_lm_layer_impl(nn::Ctx& c, int index, const LayerT& w, const Rows& r
     attend_lm(c, is_single_kv_slot ? 0 : index, index, w.q_norm, w.k_norm, r, qkv, attn, prefix_kv, capture);
     {
       auto sc = c.scope();
-      nn::Linear o_proj{.w = materialize_weight(c, w.o), .format = linear::Format::int8, .chunk_rows = 0};
+      const nn::Linear o_proj = lm_linear(c, w.o);
       for (int begin = 0; begin < r.rows; begin += a_step) {
         auto step = c.scope();
         const int n = std::min(a_step, r.rows - begin);
-        auto delta = o_proj(c, nn::Tensor<const __nv_bfloat16>(attn).slice(begin, n));
+        const auto src = attn.slice(begin, n);
+        if (!c.is_measuring() && o_proj.w.smooth_scale)
+          apply_pre_quant_scale(src.data, o_proj.w.smooth_scale, src.rows, src.cols, c.stream);
+        auto delta = o_proj(c, src);
         if (!c.is_measuring()) add_residual(h + std::size_t(begin) * hidden, delta.data, std::size_t(n) * hidden, c.stream);
       }
     }
@@ -309,18 +348,15 @@ void forward_lm_layer_impl(nn::Ctx& c, int index, const LayerT& w, const Rows& r
     {
       auto gate_sc = c.scope();
       auto normed = c.alloc<__nv_bfloat16>(n, hidden);
-      const linear::Weight iw = materialize_weight(c, w.gate_up);
-      auto coded_ws = c.alloc_ws(linear::coded_bytes(linear::Format::int8, linear::Input::plain, n, hidden));
-      if (!c.is_measuring()) {
-        rms_norm_bf16(h + std::size_t(begin) * hidden, w.ln2, n, eps, normed.data, c.stream);
-        const linear::Coded xq = linear::quantize(linear::Format::int8, linear::Path::base, linear::Input::plain,
-                                                  normed.data, n, iw.cols, coded_ws.data, c.stream);
-        linear::multiply_swiglu(linear::Format::int8, linear::Path::base, xq, iw, act.data, c.stream);
-      }
+      const nn::Linear gate_proj = lm_linear(c, w.gate_up);
+      if (!c.is_measuring()) rms_norm_bf16(h + std::size_t(begin) * hidden, w.ln2, n, eps, normed.data, c.stream);
+      gate_up(c, gate_proj, normed, act);
     }
     {
       auto down_sc = c.scope();
-      nn::Linear down_proj{.w = materialize_weight(c, w.down), .format = linear::Format::int8, .chunk_rows = 0};
+      const nn::Linear down_proj = lm_linear(c, w.down);
+      if (!c.is_measuring() && down_proj.w.smooth_scale)
+        apply_pre_quant_scale(act.data, down_proj.w.smooth_scale, act.rows, act.cols, c.stream);
       auto delta = down_proj(c, act);
       if (!c.is_measuring()) add_residual(h + std::size_t(begin) * hidden, delta.data, std::size_t(n) * hidden, c.stream);
     }
@@ -346,7 +382,7 @@ PassPlan make_pass_plan(WeightPrecision precision, int rows, int vision_rows, in
   const bool is_tight =
       (budget_bytes > 0 && budget_bytes <= k_tight_vram_bytes) || (budget_bytes == 0 && total_vram <= k_auto_tight_total_vram);
 
-  if (precision == WeightPrecision::int4) p.ring_slots = 2;
+  if (precision != WeightPrecision::int8) p.ring_slots = 2;
   else p.ring_slots = is_tight ? 2 : slots;
 
   p.is_single_kv_slot = (prefix_rows > 0 && !need_kv);
@@ -401,7 +437,8 @@ void walk_tokens(const Tokens& t, std::span<const std::uint8_t> vision_keep, OnV
 
 class EmbedReader {
  public:
-  explicit EmbedReader(const Encoder& e) : vocab_rows_(e.embed_vocab_rows), base_offset_bytes_(e.embed_offset_bytes) {
+  explicit EmbedReader(const Encoder& e)
+      : vocab_rows_(e.embed_vocab_rows), base_offset_bytes_(e.embed_offset_bytes), scales_(e.embed_scales) {
     if (e.file) {
       mapped_ = e.file->at("model.embed_tokens.weight").data;
     } else {
@@ -415,22 +452,33 @@ class EmbedReader {
       throw std::out_of_range("text encoder: token id out of embed_tokens range");
     const std::size_t at = dst.size();
     dst.resize(at + hidden);
-    if (mapped_) {
-      std::memcpy(dst.data() + at, mapped_ + static_cast<std::size_t>(token_id) * k_row_bytes, k_row_bytes);
+    if (scales_.empty()) {
+      const auto* row = read_row(token_id, dst.data() + at, k_row_bytes);
+      if (mapped_) std::memcpy(dst.data() + at, row, k_row_bytes);
       return;
     }
-    const std::uint64_t pos =
-        static_cast<std::uint64_t>(base_offset_bytes_) + static_cast<std::uint64_t>(token_id) * k_row_bytes;
-    stream_.seekg(static_cast<std::streamoff>(pos));
-    stream_.read(reinterpret_cast<char*>(dst.data() + at), static_cast<std::streamsize>(k_row_bytes));
-    if (!stream_) throw std::runtime_error("text encoder: failed reading embed_tokens row");
+    std::array<std::int8_t, hidden> scratch;
+    const auto* row = static_cast<const std::int8_t*>(read_row(token_id, scratch.data(), scratch.size()));
+    const float scale = scales_[token_id];
+    for (int i = 0; i < hidden; ++i) dst[at + i] = __float2bfloat16_rn(float(row[i]) * scale);
   }
 
  private:
+  const void* read_row(std::int32_t token_id, void* dst, std::size_t bytes) {
+    const std::size_t offset = static_cast<std::size_t>(token_id) * bytes;
+    if (mapped_) return mapped_ + offset;
+    const std::size_t pos = base_offset_bytes_ + offset;
+    stream_.seekg(static_cast<std::streamoff>(pos));
+    stream_.read(static_cast<char*>(dst), static_cast<std::streamsize>(bytes));
+    if (!stream_) throw std::runtime_error("text encoder: failed reading embed_tokens row");
+    return dst;
+  }
+
   const std::byte* mapped_ = nullptr;
   std::ifstream stream_;
   std::size_t vocab_rows_ = 0;
   std::size_t base_offset_bytes_ = 0;
+  std::span<const float> scales_;
 };
 
 void append_rows(Stack& s, const Tokens& t, std::span<const Picture> pictures, bool is_video,
@@ -517,21 +565,19 @@ std::size_t index_bytes(const Stack& s) {
 }
 
 template <class LayerT>
-std::size_t measure_lm_work_for(int rows, int attn_chunk, int mlp_chunk_rows) {
+std::size_t measure_lm_work_for(const LayerT& w, int rows, int attn_chunk, int mlp_chunk_rows) {
   nn::Ctx c = nn::Ctx::measure();
-  LayerT w;
-  w.qkv = {.rows = qkv_rows, .cols = hidden};
-  w.o = {.rows = hidden, .cols = q_heads * head_dim};
-  w.gate_up = {.rows = 2 * ffn, .cols = hidden};
-  w.down = {.rows = hidden, .cols = ffn};
   const Rows r{.rows = rows};
   forward_lm_layer_impl(c, 0, w, r, nullptr, nullptr, nullptr, attn_chunk, mlp_chunk_rows, false);
   return std::max(c.total_bytes(), std::size_t(rows) * k_row_bytes);
 }
 
 std::size_t measure_lm_work(WeightPrecision precision, int rows, int attn_chunk, int mlp_chunk_rows) {
-  return precision == WeightPrecision::int4 ? measure_lm_work_for<LayerW4>(rows, attn_chunk, mlp_chunk_rows)
-                                            : measure_lm_work_for<Layer>(rows, attn_chunk, mlp_chunk_rows);
+  if (precision == WeightPrecision::nvfp4)
+    return measure_lm_work_for(layer_nvfp4_at(nullptr), rows, attn_chunk, mlp_chunk_rows);
+  if (precision == WeightPrecision::int4)
+    return measure_lm_work_for(layer_w4_at(nullptr), rows, attn_chunk, mlp_chunk_rows);
+  return measure_lm_work_for(layer_at(nullptr), rows, attn_chunk, mlp_chunk_rows);
 }
 
 struct Layout {
@@ -715,7 +761,6 @@ void run_lm_layers(const Encoder& e, Arena& arena, const Layout& l, const Stack&
   const auto bf = [&](int id) { return reinterpret_cast<__nv_bfloat16*>(at(id)); };
   auto* const h_ptr = reinterpret_cast<float*>(at(Layout::h));
   auto* const kv_ptr = bf(Layout::prefix_kv);
-  const bool w4 = e.host.precision == WeightPrecision::int4;
   const std::size_t lm_bytes = l.slots[Layout::lm_work].bytes;
   std::byte* const lm_base = at(Layout::lm_work);
 
@@ -724,7 +769,10 @@ void run_lm_layers(const Encoder& e, Arena& arena, const Layout& l, const Stack&
 
   const auto exec_layer = [&](int layer, const std::byte* slot) {
     nn::Ctx ctx = nn::Ctx::over(lm_base, lm_bytes, stream);
-    if (w4)
+    if (e.host.precision == WeightPrecision::nvfp4)
+      forward_lm_layer_impl(ctx, layer, layer_nvfp4_at(slot), rows, h_ptr, kv_ptr, cap, plan.attn_chunk,
+                            plan.mlp_chunk_rows, plan.is_single_kv_slot);
+    else if (e.host.precision == WeightPrecision::int4)
       forward_lm_layer_impl(ctx, layer, layer_w4_at(slot), rows, h_ptr, kv_ptr, cap, plan.attn_chunk,
                             plan.mlp_chunk_rows, plan.is_single_kv_slot);
     else
@@ -910,10 +958,13 @@ std::size_t clips_per_pass(const Encoder& e, int prefix_rows, int clip_rows, std
       make_pass_plan(e.host.precision, prefix_rows + clip_rows, prefix_rows + clip_rows, 0, prefix_rows,
                      save_prefix || clips > 1, budget, total_vram);
   const std::size_t kv_layers = p.is_single_kv_slot ? 1 : layers;
-  const std::size_t unpack = e.host.precision == WeightPrecision::int4 ? std::size_t(2) * ffn * hidden : 0;
+  const std::size_t mlp_bytes = e.host.precision == WeightPrecision::nvfp4
+      ? measure_lm_work(e.host.precision, p.mlp_chunk_rows, p.attn_chunk, p.mlp_chunk_rows)
+      : std::size_t(p.mlp_chunk_rows) * (ffn * 2 + hidden * 2 + hidden) +
+            (e.host.precision == WeightPrecision::int4 ? std::size_t(2) * ffn * hidden : 0);
   const std::size_t fixed = std::size_t(p.ring_slots) * e.host.pieces.slot_bytes +
                             kv_layers * 2 * kv_heads * prefix_rows * head_dim * 2 +
-                            std::size_t(p.mlp_chunk_rows) * (ffn * 2 + hidden * 2 + hidden) + unpack + (std::size_t(256) << 20);
+                            mlp_bytes + (std::size_t(256) << 20);
   const std::size_t per_row =
       std::size_t(hidden) * sizeof(float) + std::size_t(qkv_rows + q_heads * head_dim) * 2 + 3 * k_row_bytes;
   if (avail <= fixed) return 1;
@@ -1106,7 +1157,8 @@ std::size_t estimate_vram_bytes(WeightPrecision precision, int rows, int vision_
   const int patches = std::max(vision_rows, 0) * (merge * merge);
   const PassPlan p =
       make_pass_plan(precision, rows, vision_rows, patches, cached_rows, save_prefix, effective_budget_bytes(vram_budget), total_vram);
-  const std::size_t slot_bytes = precision == WeightPrecision::int4 ? k_w4_layer_slot_bytes : k_i8_layer_slot_bytes;
+  const std::size_t slot_bytes = precision == WeightPrecision::nvfp4 ? nvfp4_slot_bytes() :
+      precision == WeightPrecision::int4 ? k_w4_layer_slot_bytes : k_i8_layer_slot_bytes;
   const std::size_t ring_bytes = std::size_t(p.ring_slots) * slot_bytes;
   const std::size_t kv_bytes = std::size_t(p.is_single_kv_slot ? 1 : layers) * 2 * kv_heads * cached_rows * head_dim * 2;
   const std::size_t ds_one = std::size_t(std::max(vision_rows, 0)) * k_row_bytes;

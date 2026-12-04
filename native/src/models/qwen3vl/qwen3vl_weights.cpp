@@ -6,6 +6,9 @@
 #include "core/pinned_uploader.h"
 #include "core/parse.h"
 #include "core/perf.h"
+#include "kernels/linear/nvfp4_format.h"
+
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -132,6 +135,14 @@ linear::Weight bf16_linear(Placer& at, int slot, const std::string& name, int ro
 }
 
 template <class LayerT>
+void walk_norms(Placer& at, int slot, const std::string& p, LayerT& l) {
+  l.ln1 = bf16s(at, slot, p + "input_layernorm.weight", hidden);
+  l.ln2 = bf16s(at, slot, p + "post_attention_layernorm.weight", hidden);
+  l.q_norm = bf16s(at, slot, p + "self_attn.q_norm.weight", head_dim);
+  l.k_norm = bf16s(at, slot, p + "self_attn.k_norm.weight", head_dim);
+}
+
+template <class LayerT>
 void walk_layer_tail(Placer& at, int slot, const std::string& p, LayerT& l) {
   constexpr int q = q_heads * head_dim, kv = kv_heads * head_dim;
   const std::string a = p + "self_attn.", m = p + "mlp.";
@@ -146,10 +157,7 @@ void walk_layer_tail(Placer& at, int slot, const std::string& p, LayerT& l) {
   scales(m + "up_proj", ffn);
   l.o.scale = scales(a + "o_proj", hidden);
   l.down.scale = scales(m + "down_proj", hidden);
-  l.ln1 = bf16s(at, slot, p + "input_layernorm.weight", hidden);
-  l.ln2 = bf16s(at, slot, p + "post_attention_layernorm.weight", hidden);
-  l.q_norm = bf16s(at, slot, a + "q_norm.weight", head_dim);
-  l.k_norm = bf16s(at, slot, a + "k_norm.weight", head_dim);
+  walk_norms(at, slot, p, l);
 }
 
 Layer walk_layer(Placer& at, int slot, const std::string& p) {
@@ -171,6 +179,49 @@ Layer walk_layer(Placer& at, int slot, const std::string& p) {
   l.o.codes = codes(a + "o_proj", hidden, q);
   l.down.codes = codes(m + "down_proj", hidden, ffn);
   walk_layer_tail(at, slot, p, l);
+  return l;
+}
+
+void expect_comfy_format(const Safetensors& file, const std::string& name, std::string_view format) {
+  const TensorView& spec = file.at(name + ".comfy_quant");
+  const char* begin = reinterpret_cast<const char*>(spec.data);
+  const auto meta = nlohmann::json::parse(begin, begin + spec.bytes, nullptr, false);
+  if (spec.dtype != Dtype::u8 || !meta.is_object() || meta.value("format", "") != format ||
+      meta.value("convrot", false))
+    throw std::runtime_error("text encoder: unsupported ComfyUI quantization for " + name);
+}
+
+linear::Weight nvfp4_linear(Placer& at, int slot, const std::string& name, int rows, int cols, bool smooth = false) {
+  constexpr int block = linear::nvfp4::k_block_elems;
+  bool scalar = true;
+  if (const Safetensors* f = at.checkpoint()) {
+    expect_comfy_format(*f, name, "nvfp4");
+    scalar = f->at(name + ".weight_scale_2").shape.empty();
+    if (!smooth && f->has(name + ".pre_quant_scale"))
+      throw std::runtime_error("text encoder: unsupported pre_quant_scale for " + name);
+  }
+  linear::Weight w{.rows = rows, .cols = cols};
+  w.codes = at(slot, name + ".weight", std::size_t(rows) * cols / 2, Dtype::u8, {rows, cols / 2});
+  w.block_scale = reinterpret_cast<const std::uint8_t*>(
+      at(slot, name + ".weight_scale", std::size_t(rows) * (cols / block), Dtype::f8_e4m3, {rows, cols / block}));
+  w.scale = reinterpret_cast<float*>(at(
+      slot, name + ".weight_scale_2", sizeof(float), Dtype::f32,
+      scalar ? std::initializer_list<std::int64_t>{} : std::initializer_list<std::int64_t>{1}));
+  if (smooth) w.smooth_scale = bf16s(at, slot, name + ".pre_quant_scale", cols);
+  return w;
+}
+
+LayerNvfp4 walk_layer_nvfp4(Placer& at, int slot, const std::string& p) {
+  constexpr int q = q_heads * head_dim, kv = kv_heads * head_dim;
+  const std::string a = p + "self_attn.", m = p + "mlp.";
+  LayerNvfp4 l;
+  l.qkv.parts = {nvfp4_linear(at, slot, a + "q_proj", q, hidden), nvfp4_linear(at, slot, a + "k_proj", kv, hidden),
+                 nvfp4_linear(at, slot, a + "v_proj", kv, hidden)};
+  l.o.parts = {nvfp4_linear(at, slot, a + "o_proj", hidden, q, true)};
+  l.gate_up.parts = {nvfp4_linear(at, slot, m + "gate_proj", ffn, hidden),
+                     nvfp4_linear(at, slot, m + "up_proj", ffn, hidden)};
+  l.down.parts = {nvfp4_linear(at, slot, m + "down_proj", hidden, ffn, true)};
+  walk_norms(at, slot, p, l);
   return l;
 }
 
@@ -502,6 +553,30 @@ LayerW4 layer_w4_at(const std::byte* slot) {
   return walk_layer_w4(view, 0, "");
 }
 
+LayerNvfp4 layer_nvfp4_at(const std::byte* slot) {
+  Placer view({const_cast<std::byte*>(slot)});
+  return walk_layer_nvfp4(view, 0, "");
+}
+
+std::size_t nvfp4_slot_bytes() {
+  static const std::size_t bytes = [] {
+    Placer sizing(std::vector<std::byte*>(vision_pieces_w4 + 1, nullptr));
+    walk_vision(sizing, vision_pieces_w4);
+    walk_layer_nvfp4(sizing, vision_pieces_w4, "");
+    std::size_t max_bytes = 0;
+    for (int i = 0; i <= vision_pieces_w4; ++i) max_bytes = std::max(max_bytes, sizing.end(i));
+    return max_bytes;
+  }();
+  return bytes;
+}
+
+std::vector<float> load_embedding_scales(const Safetensors& checkpoint, std::int64_t rows) {
+  const std::string name = "model.embed_tokens";
+  expect_comfy_format(checkpoint, name, "int8_tensorwise");
+  expect_tensor(checkpoint, name + ".weight_scale", Dtype::f32, {rows, 1});
+  return read_as<float>(checkpoint, name + ".weight_scale");
+}
+
 Vision vision_at(std::span<const std::byte* const> slot_ptrs) {
   const int n = int(slot_ptrs.size());
   if (n != vision_pieces && n != vision_pieces_w4)
@@ -517,14 +592,19 @@ Vision vision_at(const std::byte* v0, const std::byte* v1, const std::byte* v2) 
   return vision_at(ptrs);
 }
 
-Host load(const Safetensors& checkpoint) {
-  AllocatedHost alloc = allocate_host(
-      WeightPrecision::int8, vision_pieces, [](Placer& p, int slot) { walk_layer(p, slot, ""); }, false);
+Host load(const Safetensors& checkpoint, WeightPrecision precision) {
+  const int v_pieces = precision == WeightPrecision::nvfp4 ? vision_pieces_w4 : vision_pieces;
+  const auto walk = [precision](Placer& p, int slot, const std::string& name) {
+    if (precision == WeightPrecision::nvfp4) walk_layer_nvfp4(p, slot, name);
+    else walk_layer(p, slot, name);
+  };
+  AllocatedHost alloc =
+      allocate_host(precision, v_pieces, [&](Placer& p, int slot) { walk(p, slot, ""); }, false);
   if (!alloc.host.is_pinned()) {
-    Placer view(std::vector<std::byte*>(vision_pieces + layers, nullptr), &checkpoint);
-    walk_vision(view, vision_pieces);
+    Placer view(std::vector<std::byte*>(v_pieces + layers, nullptr), &checkpoint);
+    walk_vision(view, v_pieces);
     for (int layer = 0; layer < layers; ++layer)
-      walk_layer(view, vision_pieces + layer, "model.layers." + std::to_string(layer) + ".");
+      walk(view, v_pieces + layer, "model.layers." + std::to_string(layer) + ".");
     alloc.host.pieces.copies = view.take_copies();
     log("text_weights", std::format("host=mmap gb={:.2f} slot_mb={:.1f} pieces={}",
                                       double(alloc.total) / 1e9, double(alloc.host.pieces.slot_bytes) / 1048576.0,
@@ -533,9 +613,9 @@ Host load(const Safetensors& checkpoint) {
   }
 
   Placer loading(alloc.bases, &checkpoint);
-  walk_vision(loading, vision_pieces);
+  walk_vision(loading, v_pieces);
   for (int layer = 0; layer < layers; ++layer)
-    walk_layer(loading, vision_pieces + layer, "model.layers." + std::to_string(layer) + ".");
+    walk(loading, v_pieces + layer, "model.layers." + std::to_string(layer) + ".");
 
   const std::vector<HostCopy> copies = to_host_copies(checkpoint, loading.jobs());
   bool used_mmap = (checkpoint.mapped().direct_align_bytes() == 0);

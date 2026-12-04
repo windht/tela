@@ -167,6 +167,7 @@ add_library(h3_qwen3vl STATIC
   src/models/qwen3vl/kernels/qwen3vl_kernels.cu
 )
 target_link_libraries(h3_qwen3vl PUBLIC h3_common)
+target_include_directories(h3_qwen3vl SYSTEM PRIVATE third_party)
 
 h3_library(h3_engine src/engine/*.cpp)
 target_link_libraries(h3_engine PUBLIC h3_dit h3_video_vae h3_audio_vae h3_qwen3vl h3_common)

@@ -224,9 +224,10 @@ struct Codecs::Impl {
       std::lock_guard<std::mutex> lock(state_mu);
       any_resident = text || video_enc || video_dec || image_dec || audio || audio_dec;
     }
-    const std::size_t min_total = paths.is_text_int4 ? (std::size_t(40) << 30) : (std::size_t(36) << 30);
+    const bool text_int4 = paths.text_precision == text_encoder::WeightPrecision::int4;
+    const std::size_t min_total = std::size_t(text_int4 ? 40 : 36) << 30;
     const std::size_t min_avail =
-        !any_resident ? (paths.is_text_int4 ? (std::size_t(24) << 30) : (std::size_t(12) << 30))
+        !any_resident ? (std::size_t(text_int4 ? 24 : 12) << 30)
                       : ResidencyPolicy::k_resident_floor;
     return total > min_total && avail >= min_avail;
   }
@@ -248,9 +249,7 @@ struct Codecs::Impl {
       std::lock_guard<std::mutex> lock(state_mu);
       if (text) return *text;
     }
-    auto loaded = text_encoder::open(
-        paths.text_encoder, tokenizer_dir,
-        paths.is_text_int4 ? text_encoder::WeightPrecision::int4 : text_encoder::WeightPrecision::int8);
+    auto loaded = text_encoder::open(paths.text_encoder, tokenizer_dir, paths.text_precision);
     text_encoder::set_vram_budget(*loaded, vram_budget);
     std::lock_guard<std::mutex> lock(state_mu);
     if (!text) set_text(std::move(loaded));
@@ -668,7 +667,7 @@ std::size_t Codecs::encode_scratch_bytes(const Geometry& g, bool need_prompt, bo
     const int guide_vtokens = ((sampled + 1) / 2) * (g.guide_height / 32) * (g.guide_width / 32);
     const int vision_rows = sheet_vtokens + guide_vtokens;
     const int cached_rows = sheet_vtokens > 0 ? sheet_vtokens + 16 : 0;
-    const auto prec = impl_->paths.is_text_int4 ? text_encoder::WeightPrecision::int4 : text_encoder::WeightPrecision::int8;
+    const auto prec = impl_->paths.text_precision;
     text_need = text_encoder::estimate_vram_bytes(prec, vision_rows + 160, vision_rows, cached_rows, impl_->vram_budget, true);
   }
 

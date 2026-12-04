@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
@@ -254,6 +255,11 @@ H3_NVFP4_HD std::uint8_t choose_sf_weighted(const float (&v)[16], const float (&
 H3_NVFP4_HD int scale_row_stride(int rows) { return (rows + 3) & ~3; }
 H3_NVFP4_HD int mxfp8_scale_stride(int rows) { return (rows + 7) & ~7; }
 H3_NVFP4_HD int scale_k64_count(int cols) { return (cols + k_mma_k - 1) / k_mma_k; }
+
+H3_NVFP4_HD std::size_t comfy_scale_offset(int row, int block, int tiles_k) {
+  const std::size_t tile = std::size_t(row / 128) * tiles_k + block / 4;
+  return tile * 512 + (row % 32) * 16 + ((row % 128) / 32) * 4 + block % 4;
+}
 
 }
 

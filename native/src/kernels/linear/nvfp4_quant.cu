@@ -1026,6 +1026,27 @@ __global__ void __launch_bounds__(k_quant_threads)
   }
 }
 
+__global__ void __launch_bounds__(k_quant_threads)
+    dequantize_comfy_kernel(const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales,
+                            const float* __restrict__ global_scale, __nv_bfloat16* __restrict__ out, int cols) {
+  const int row = blockIdx.x, blocks = cols / k_block_elems;
+  const float s2 = *global_scale;
+  const int tiles_k = scale_k64_count(cols);
+  const auto* src = reinterpret_cast<const uint2*>(codes + std::size_t(row) * (cols / 2));
+  auto* dst = out + std::size_t(row) * cols;
+  for (int b = threadIdx.x; b < blocks; b += k_quant_threads) {
+    const float scale = decode_e4m3(scales[comfy_scale_offset(row, b, tiles_k)]) * s2;
+    const uint2 packed = src[b];
+    auto* pairs = reinterpret_cast<__nv_bfloat162*>(dst + b * k_block_elems);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const auto byte = static_cast<std::uint8_t>((i < 4 ? packed.x : packed.y) >> ((i % 4) * 8));
+      pairs[i] = __floats2bfloat162_rn(decode_e2m1(unpack_e2m1_hi(byte)) * scale,
+                                     decode_e2m1(unpack_e2m1_lo(byte)) * scale);
+    }
+  }
+}
+
 __global__ void __launch_bounds__(256)
     transpose_u32_kernel(const std::uint32_t* __restrict__ src, std::uint32_t* __restrict__ dst, int src_rows,
                          int src_cols, int src_stride, int dst_rows, int dst_cols) {
@@ -1724,6 +1745,15 @@ void dequantize_weight(const Weight& w, float* out, cudaStream_t stream) {
     dequantize_weight_kernel<H16><<<w.rows, k_quant_threads, 0, stream>>>(
         codes, bs_u32, w.scale, out, w.cols, scale_row_stride(w.rows));
   });
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void dequantize_comfy_weight(const Weight& w, __nv_bfloat16* out, cudaStream_t stream) {
+  validate_weight(w, out, "nvfp4 dequantize_comfy_weight");
+  if (w.rows % 128 != 0 || w.cols % k_mma_k != 0 || w.hadamard != 0 || w.rank != 0)
+    throw std::invalid_argument("nvfp4 dequantize_comfy_weight: unsupported weight layout");
+  dequantize_comfy_kernel<<<w.rows, k_quant_threads, 0, stream>>>(
+      static_cast<const std::uint8_t*>(w.codes), w.block_scale, w.scale, out, w.cols);
   CUDA_CHECK(cudaGetLastError());
 }
 
