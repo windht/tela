@@ -10,6 +10,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace h3;
@@ -349,6 +350,21 @@ void test_openai_router() {
 
     check::require(router.dispatch(make_req("POST", "/v1/videos", R"({"prompt":"bad","frames":2})")).status == 400,
                    "POST /v1/videos rejects frames < 5 synchronously");
+
+    const std::pair<const char*, nlohmann::json> invalid_webhooks[] = {
+        {"number", 10},
+        {"empty URL", ""},
+        {"file URL", "file:///tmp/webhook"},
+        {"missing host", "https:///webhook"},
+        {"URL with user info", "https://user@host/webhook"},
+        {"URL with a NUL byte", std::string("https://host/") + '\0'},
+    };
+    for (const auto& [label, webhook] : invalid_webhooks) {
+      const auto body = nlohmann::json{{"prompt", "waves"}, {"frames", 22}, {"webhook", webhook}}.dump();
+      const auto res = router.dispatch(make_req("POST", "/v1/videos", body));
+      check::require(res.status == 400 && nlohmann::json::parse(res.body)["error"]["param"] == "webhook",
+                     std::string("POST /v1/videos rejects webhook: ") + label);
+    }
   }
 
   {

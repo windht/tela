@@ -6,6 +6,7 @@
 #include "engine/options.h"
 #include "h3/engine.h"
 #include "output_name.h"
+#include "webhook.h"
 
 #include <nlohmann/json.hpp>
 
@@ -1022,6 +1023,7 @@ class ApiRouter {
     }
     jobs_cv_.notify_all();
     if (worker_.joinable()) worker_.join();
+    webhooks_.stop();
     {
       std::lock_guard<std::mutex> lk(jobs_mu_);
       for (const auto& [_, rec] : jobs_) remove_job_files(*rec);
@@ -1074,7 +1076,7 @@ class ApiRouter {
   using Clock = std::chrono::steady_clock;
 
   struct VideoRecord {
-    std::string id, model, size_label;
+    std::string id, model, size_label, webhook_url;
     VideoJobStatus status = VideoJobStatus::queued;
     int progress = 0;
     std::int64_t created_at = 0;
@@ -1261,11 +1263,15 @@ class ApiRouter {
 
   HttpResponse handle_video_create(const HttpRequest& req) {
     std::vector<std::filesystem::path> owned_inputs, uploaded_refs;
-    std::string mask_path;
+    std::string mask_path, webhook_url;
     RenderJob job;
     try {
       const nlohmann::json j = detail::parse_request_fields(req, work_dir_, seq_, uploaded_refs, mask_path, owned_inputs);
       const detail::JsonReader r{j};
+      if (auto url = r.opt_str("webhook", "an HTTP or HTTPS URL")) {
+        if (!webhook::valid_url(*url)) throw BadRequest("'webhook' must be a valid HTTP or HTTPS URL", "webhook");
+        webhook_url = std::move(*url);
+      }
       job.prompt = r.req_str("prompt", "string");
       detail::parse_common_sampling(r, job);
       detail::parse_media_fields(r, job);
@@ -1297,6 +1303,7 @@ class ApiRouter {
     auto rec = std::make_shared<VideoRecord>();
     rec->id = next_id("vid");
     rec->model = job.model;
+    rec->webhook_url = std::move(webhook_url);
     rec->size_label = !job.size.empty() ? job.size
                       : (job.width > 0 && job.height > 0 ? (std::to_string(job.width) + "x" + std::to_string(job.height)) : "auto");
     rec->created_at = unix_now();
@@ -1460,6 +1467,8 @@ class ApiRouter {
         rec->temp_inputs.clear();
       }
       for (const auto& p : inputs_to_rm) { std::error_code ec; std::filesystem::remove(p, ec); }
+      if (!rec->webhook_url.empty())
+        webhooks_.enqueue(std::move(rec->webhook_url), rec->id, status_text(rec->status));
     }
   }
 
@@ -1474,6 +1483,7 @@ class ApiRouter {
   std::map<std::string, std::shared_ptr<VideoRecord>> jobs_;
   std::deque<std::string> job_order_, queue_;
   std::thread worker_;
+  webhook::Queue webhooks_;
 
   std::mutex img_mu_;
   std::map<std::string, ImageArtifact> images_;

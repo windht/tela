@@ -535,6 +535,8 @@ curl -s -X POST http://127.0.0.1:8765/free
 
 `tela serve` accepts `--crf <0..51>` and `--pix-fmt <yuv420p|yuv444p>` as server-wide `.mp4` defaults (falling back to `$TELA_CRF` / `16` and `yuv420p`), overridable per request via JSON `"crf"` and `"pix_fmt"`. A thin zero-dependency ComfyUI custom node pack talking to `/v1/*` lives in [`comfyui/`](../comfyui/README.md).
 
+For job completion notifications, set `"webhook": "https://example.com/tela/jobs"` on `POST /v1/videos` (JSON or multipart). A background worker sends one JSON POST with `{"id":"vid_...","status":"completed"}` or `status: "failed"`. Return HTTP 200. Delivery requires `curl` on the server's PATH and has a 5-second timeout. Delivery is best effort, without retries or redirects. A full callback queue or server shutdown can drop pending notifications. Use the video status and content endpoints for job details and results. Restrict access to `tela serve` to callers you trust to choose an outbound URL.
+
 ---
 
 ## Subcommands
