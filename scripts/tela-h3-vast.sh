@@ -11,7 +11,7 @@ case "$mode" in serve|prepare) ;; *) fail 'Usage: tela-h3-vast.sh [serve|prepare
 export TELA_MODELS="${TELA_MODELS:-$HOME/.tela/models}"
 tela_dir=${TELA_INSTALL_DIR:-$HOME/.tela/releases}
 listen=${TELA_LISTEN:-127.0.0.1:8765}
-version=v0.4.34
+version=v0.4.35
 
 if command -v nvidia-smi >/dev/null; then
   capabilities=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader,nounits)
@@ -62,7 +62,7 @@ tela="$tela_dir/$version/bin/tela"
 if [[ ! -x $tela ]]; then
   archive=tela-linux-x86_64.tar.gz
   download "https://github.com/sfumato-ai/tela/releases/download/$version/$archive" \
-    "$tela_dir/$archive" 612733655 38028859db66a76a1d214b6083d813f67caf311017f36d68911bb9494a58a1ef
+    "$tela_dir/$archive" 612730070 24e6b69256bb361b66c397bbcf220d227487b51b1e8d1e484421dcf2c8c659c3
   staging=$(mktemp -d "$tela_dir/.extract.XXXXXXXX")
   trap 'rm -rf -- "$staging"' EXIT
   tar -xzf "$tela_dir/$archive" -C "$staging"

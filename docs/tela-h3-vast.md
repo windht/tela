@@ -1,6 +1,6 @@
 # Tela H3 on Vast.ai
 
-Use a Linux x86‑64 CUDA image with an NVIDIA `sm_120` GPU, such as an RTX 5060 or RTX 5090. The pinned Tela v0.4.34 release includes its CUDA 12.8 runtime libraries. The CUDA 13 image supplies the container environment, and the Vast host supplies the NVIDIA driver.
+Use a Linux x86‑64 CUDA image with an NVIDIA `sm_120` GPU, such as an RTX 5060 or RTX 5090. The pinned Tela v0.4.35 release includes its CUDA 12.8 runtime libraries. The CUDA 13 image supplies the container environment, and the Vast host supplies the NVIDIA driver.
 
 Set **Disk Space** to **70 GB** in the Vast instance search. The downloads total 42.97 GB, including a 613 MB Tela archive. The remaining space covers the container image, release extraction, cache, and initial video outputs.
 
@@ -33,6 +33,6 @@ The server starts with the OliviaRossi checkpoint and Pi‑H3 1.5 4‑step DWD a
 
 ## Completion webhook
 
-Tela v0.4.34 returns `202` and a job ID from `POST /v1/videos`. It exposes terminal status at `GET /v1/videos/{id}` and serves the MP4 at `GET /v1/videos/{id}/content` after completion. An authenticated wrapper on the same Vast instance can accept job submissions, save the application job ID and Tela job ID, and check Tela's status over loopback. Lets Gen can receive completion through the webhook.
+Tela returns `202` and a job ID from `POST /v1/videos`. It exposes terminal status at `GET /v1/videos/{id}` and serves the MP4 at `GET /v1/videos/{id}/content` after completion. An authenticated wrapper on the same Vast instance can accept job submissions, save the application job ID and Tela job ID, and check Tela's status over loopback. Lets Gen can receive completion through the webhook.
 
 On success, the wrapper should copy the MP4 to durable storage before posting a signed callback with the job ID, status, and result URL. On failure it should send the job ID and error. Use a configured callback destination, retry delivery with a stable event ID, and have the receiver deduplicate it. Retain the pending delivery across wrapper restarts. A lost Tela job after a process restart needs explicit reconciliation because Tela holds the job queue in that process.
