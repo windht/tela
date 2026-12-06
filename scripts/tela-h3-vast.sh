@@ -93,18 +93,32 @@ if [[ ! -x $tela ]]; then
 fi
 
 pih3=https://huggingface.co/Lakonik/pi-H3/resolve/dc5e89e06d898f014f705e6b1108fa5b25f3b396
+codecopsd=https://huggingface.co/HikariDawn/CodecOPSD-H3-Ref2VA/resolve/bbed8513c65d06008f07d4e6be7140eab86c6d41
 olivia=https://huggingface.co/OliviaRossi/Minimax-H3-Sulphur3-10Erosmax-SingularityV2-TriPrism-TurboFusion/resolve/777511961b98ff813f34c64f16ce2c4d9c2e6aa7
-checkpoint=Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_int8_convrot.safetensors
+checkpoint_source=Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_int8_convrot.safetensors
+checkpoint=minimax_h3_ref2va_$checkpoint_source
+checkpoint_size=21057666992
 dwd_adapter=pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors
+ref_lora=codecopsd_minimax_h3_ref2va.safetensors
+
+# Tela's model inventory expects both "minimax" and "h3" in the local filename.
+legacy_checkpoint="$TELA_MODELS/diffusion_models/$checkpoint_source"
+installed_checkpoint="$TELA_MODELS/diffusion_models/$checkpoint"
+if [[ ! -e $installed_checkpoint && $(file_size "$legacy_checkpoint") == "$checkpoint_size" ]]; then
+  mv -- "$legacy_checkpoint" "$installed_checkpoint"
+elif [[ ! -e $installed_checkpoint && ! -e $installed_checkpoint.part && -f $legacy_checkpoint.part ]]; then
+  mv -- "$legacy_checkpoint.part" "$installed_checkpoint.part"
+fi
 
 while read -r source path size sha; do
   download "$source" "$TELA_MODELS/$path" "$size" "$sha"
 done <<EOF
-$olivia/$checkpoint diffusion_models/$checkpoint 21057666992 75e7dbd540aaac8a14545fc01780da3c9940b89aed2c523f2f7786d36558540f
+$olivia/$checkpoint_source diffusion_models/$checkpoint $checkpoint_size 75e7dbd540aaac8a14545fc01780da3c9940b89aed2c523f2f7786d36558540f
 $text_source/text_encoders/$text_file text_encoders/$text_file $text_size $text_sha
 $comfy/vae/minimax_h3_video_vae_int8_convrot.safetensors vae/minimax_h3_video_vae_int8_convrot.safetensors 2811065184 52a2c8c73583c86e4f41cdcce3a6ad0ea562987bc0bf3d60a0cef5f5c8e60c0e
 $comfy/vae/minimax_h3_audio_vae_fp32.safetensors vae/minimax_h3_audio_vae_fp32.safetensors 605254808 8e505d95dd1561d47abd43d4238fd40d9bb1ae9e147ed0a4cba778d76ae4db48
 $pih3/$dwd_adapter loras/$dwd_adapter 2192176240 107f17aa1b6e4e228f0fdfd7620090546c6b23fdc6a90d515a33dcfff7b7f3a6
+$codecopsd/$ref_lora loras/$ref_lora 2620463888 6836d3496613f806e2c3bd69b81e267c9f8741a0bb9ef24ad1ea3692ed1b79c8
 EOF
 
 "$tela" doctor --models "$TELA_MODELS"
@@ -112,5 +126,6 @@ if [[ $mode == prepare ]]; then exit 0; fi
 
 exec "$tela" serve --models "$TELA_MODELS" --checkpoint "$TELA_MODELS/diffusion_models/$checkpoint" \
   --quant dit=int8 --quant "text=$text_quant" --quant vae-video-dec=int8 \
-  --lora none --dwd-adapter "$TELA_MODELS/loras/$dwd_adapter" \
+  --lora "$TELA_MODELS/loras/$ref_lora:1.0:ref" --ref-tokens codec --guide-megapixels 0.4 \
+  --dwd-adapter "$TELA_MODELS/loras/$dwd_adapter" \
   --sampler piflow --cfg 1.0 --steps 4 --shift 12/3 --listen "$listen"

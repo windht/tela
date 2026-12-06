@@ -2,7 +2,7 @@
 
 Use a Linux x86‑64 CUDA image. The default NVFP4‑AWQ text encoder requires an NVIDIA `sm_120` GPU, such as an RTX 5060 or RTX 5090. On an RTX 3090 (`sm_86`), set `TELA_TEXT_QUANT=w4a8` in the Vast environment or export it before executing the script. The pinned Tela v0.4.35 release includes its CUDA 12.8 runtime libraries. The CUDA 13 image supplies the container environment, and the Vast host supplies the NVIDIA driver.
 
-Set **Disk Space** to **70 GB** in the Vast instance search. Downloads total 42.97 GB with NVFP4‑AWQ or 42.00 GB with W4A8, including a 613 MB Tela archive. The remaining space covers the container image, release extraction, cache, and initial video outputs.
+Set **Disk Space** to **70 GB** in the Vast instance search. Downloads total 45.59 GB with NVFP4‑AWQ or 44.62 GB with W4A8, including a 613 MB Tela archive. The remaining space covers the container image, release extraction, cache, and initial video outputs.
 
 Paste this into the Vast **On-start Script** field. The script installs Tela and downloads the weights inside the instance. It runs `tela doctor` before launching the server in the foreground.
 
@@ -20,7 +20,7 @@ Tela listens on `127.0.0.1:8765` by default. Set `TELA_LISTEN` for a different p
 
 ## Weights and sampling
 
-The script installs five weight files totaling 42.35 GB with NVFP4‑AWQ or 41.39 GB with W4A8.
+The script installs six weight files totaling 44.97 GB with NVFP4‑AWQ or 44.01 GB with W4A8.
 
 | Component | Weights |
 | --- | --- |
@@ -28,8 +28,9 @@ The script installs five weight files totaling 42.35 GB with NVFP4‑AWQ or 41.3
 | Text encoder | Qwen3‑VL 32B NVFP4‑AWQ (`text=nvfp4a8`) or Qwen3‑VL 32B INT4 (`text=w4a8`) |
 | VAEs | MiniMax H3 Video INT8 ConvRot and Audio FP32 |
 | Adapter | Lakonik Pi‑H3 1.5 DWD INT8 ConvRot, 4‑step |
+| Reference LoRA | HikariDawn CodecOPSD-H3-Ref2VA, reference-only at strength `1.0` |
 
-The server starts with the OliviaRossi checkpoint and Pi‑H3 1.5 4‑step DWD adapter, using `piflow`, CFG `1.0`, and video/audio shift `12/3`. A default `/v1/videos` request inherits these settings. The DWD adapter decodes video directly, the Video VAE encodes image conditioning, and the Audio VAE decodes generated audio. This checkpoint and adapter combination still needs a GPU render on Vast.
+The server starts with the OliviaRossi checkpoint and Pi‑H3 1.5 4‑step DWD adapter, using `piflow`, CFG `1.0`, and video/audio shift `12/3`. A default `/v1/videos` request inherits these settings, CodecOPSD reference-token pruning, and a 0.4 MP guide-video size. A path suffix such as `/path/guide.mp4:0.28mp` overrides the guide size. Output resolution uses the request's `width` and `height`. The DWD adapter decodes video directly, the Video VAE encodes image conditioning, and the Audio VAE decodes generated audio.
 
 ## Completion webhook
 
