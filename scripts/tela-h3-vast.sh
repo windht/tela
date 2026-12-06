@@ -11,11 +11,31 @@ case "$mode" in serve|prepare) ;; *) fail 'Usage: tela-h3-vast.sh [serve|prepare
 export TELA_MODELS="${TELA_MODELS:-$HOME/.tela/models}"
 tela_dir=${TELA_INSTALL_DIR:-$HOME/.tela/releases}
 listen=${TELA_LISTEN:-127.0.0.1:8765}
+text_quant=${TELA_TEXT_QUANT:-nvfp4a8}
 version=v0.4.35
+
+comfy=https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/4b53a35191437de05370da548e59aeabe2a5a09a
+case "$text_quant" in
+  nvfp4a8)
+    text_source=$comfy
+    text_file=qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors
+    text_size=15687142551
+    text_sha=35a88d51044231fe332301d7a62aa81e3f2cba62febeb446e2c1e3e0ef76f2c6
+    text_gpu='12\.0'
+    ;;
+  w4a8)
+    text_source=https://huggingface.co/sfumato-ai/MiniMax-H3-INT4/resolve/d3dd1176ca918df20db4dfebca76a80e331c0012
+    text_file=qwen3vl_32b_minimax_h3_int4.safetensors
+    text_size=14725124160
+    text_sha=55aa13b2a012ca32f09f1c898e93f66344f3b897559068d11733dabff6ac0a6b
+    text_gpu='8\.(6|9)|12\.0'
+    ;;
+  *) fail 'TELA_TEXT_QUANT must be nvfp4a8 or w4a8.' ;;
+esac
 
 if command -v nvidia-smi >/dev/null; then
   capabilities=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader,nounits)
-  [[ $capabilities == *12.0* ]] || fail 'The pinned Linux release and NVFP4 encoder require an sm_120 GPU.'
+  grep -Exq "$text_gpu" <<< "$capabilities" || fail "Unsupported GPU for text=$text_quant. On RTX 3090, set TELA_TEXT_QUANT=w4a8."
 fi
 
 packages=()
@@ -72,7 +92,6 @@ if [[ ! -x $tela ]]; then
   rm -f -- "$tela_dir/$archive"
 fi
 
-comfy=https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/4b53a35191437de05370da548e59aeabe2a5a09a
 pih3=https://huggingface.co/Lakonik/pi-H3/resolve/dc5e89e06d898f014f705e6b1108fa5b25f3b396
 olivia=https://huggingface.co/OliviaRossi/Minimax-H3-Sulphur3-10Erosmax-SingularityV2-TriPrism-TurboFusion/resolve/777511961b98ff813f34c64f16ce2c4d9c2e6aa7
 checkpoint=Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_int8_convrot.safetensors
@@ -82,7 +101,7 @@ while read -r source path size sha; do
   download "$source" "$TELA_MODELS/$path" "$size" "$sha"
 done <<EOF
 $olivia/$checkpoint diffusion_models/$checkpoint 21057666992 75e7dbd540aaac8a14545fc01780da3c9940b89aed2c523f2f7786d36558540f
-$comfy/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors 15687142551 35a88d51044231fe332301d7a62aa81e3f2cba62febeb446e2c1e3e0ef76f2c6
+$text_source/text_encoders/$text_file text_encoders/$text_file $text_size $text_sha
 $comfy/vae/minimax_h3_video_vae_int8_convrot.safetensors vae/minimax_h3_video_vae_int8_convrot.safetensors 2811065184 52a2c8c73583c86e4f41cdcce3a6ad0ea562987bc0bf3d60a0cef5f5c8e60c0e
 $comfy/vae/minimax_h3_audio_vae_fp32.safetensors vae/minimax_h3_audio_vae_fp32.safetensors 605254808 8e505d95dd1561d47abd43d4238fd40d9bb1ae9e147ed0a4cba778d76ae4db48
 $pih3/$dwd_adapter loras/$dwd_adapter 2192176240 107f17aa1b6e4e228f0fdfd7620090546c6b23fdc6a90d515a33dcfff7b7f3a6
@@ -92,6 +111,6 @@ EOF
 if [[ $mode == prepare ]]; then exit 0; fi
 
 exec "$tela" serve --models "$TELA_MODELS" --checkpoint "$TELA_MODELS/diffusion_models/$checkpoint" \
-  --quant dit=int8 --quant text=nvfp4a8 --quant vae-video-dec=int8 \
+  --quant dit=int8 --quant "text=$text_quant" --quant vae-video-dec=int8 \
   --lora none --dwd-adapter "$TELA_MODELS/loras/$dwd_adapter" \
   --sampler piflow --cfg 1.0 --steps 4 --shift 12/3 --listen "$listen"

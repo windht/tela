@@ -1,8 +1,8 @@
 # Tela H3 on Vast.ai
 
-Use a Linux x86‑64 CUDA image with an NVIDIA `sm_120` GPU, such as an RTX 5060 or RTX 5090. The pinned Tela v0.4.35 release includes its CUDA 12.8 runtime libraries. The CUDA 13 image supplies the container environment, and the Vast host supplies the NVIDIA driver.
+Use a Linux x86‑64 CUDA image. The default NVFP4‑AWQ text encoder requires an NVIDIA `sm_120` GPU, such as an RTX 5060 or RTX 5090. On an RTX 3090 (`sm_86`), set `TELA_TEXT_QUANT=w4a8` in the Vast environment or export it before executing the script. The pinned Tela v0.4.35 release includes its CUDA 12.8 runtime libraries. The CUDA 13 image supplies the container environment, and the Vast host supplies the NVIDIA driver.
 
-Set **Disk Space** to **70 GB** in the Vast instance search. The downloads total 42.97 GB, including a 613 MB Tela archive. The remaining space covers the container image, release extraction, cache, and initial video outputs.
+Set **Disk Space** to **70 GB** in the Vast instance search. Downloads total 42.97 GB with NVFP4‑AWQ or 42.00 GB with W4A8, including a 613 MB Tela archive. The remaining space covers the container image, release extraction, cache, and initial video outputs.
 
 Paste this into the Vast **On-start Script** field. The script installs Tela and downloads the weights inside the instance. It runs `tela doctor` before launching the server in the foreground.
 
@@ -20,12 +20,12 @@ Tela listens on `127.0.0.1:8765` by default. Set `TELA_LISTEN` for a different p
 
 ## Weights and sampling
 
-The script installs five weight files totaling 42.35 GB.
+The script installs five weight files totaling 42.35 GB with NVFP4‑AWQ or 41.39 GB with W4A8.
 
 | Component | Weights |
 | --- | --- |
 | DiT | OliviaRossi Sulphur3 / 10ErosMax / SingularityV2 TriPRISM TurboFusion, INT8 ConvRot |
-| Text encoder | Qwen3‑VL 32B NVFP4‑AWQ, `text=nvfp4a8` |
+| Text encoder | Qwen3‑VL 32B NVFP4‑AWQ (`text=nvfp4a8`) or Qwen3‑VL 32B INT4 (`text=w4a8`) |
 | VAEs | MiniMax H3 Video INT8 ConvRot and Audio FP32 |
 | Adapter | Lakonik Pi‑H3 1.5 DWD INT8 ConvRot, 4‑step |
 
