@@ -76,6 +76,7 @@ comfy=https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/4b53a35191437de05370da
 pih3=https://huggingface.co/Lakonik/pi-H3/resolve/dc5e89e06d898f014f705e6b1108fa5b25f3b396
 olivia=https://huggingface.co/OliviaRossi/Minimax-H3-Sulphur3-10Erosmax-SingularityV2-TriPrism-TurboFusion/resolve/777511961b98ff813f34c64f16ce2c4d9c2e6aa7
 checkpoint=Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_int8_convrot.safetensors
+dwd_adapter=pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors
 
 while read -r source path size sha; do
   download "$source" "$TELA_MODELS/$path" "$size" "$sha"
@@ -84,8 +85,7 @@ $olivia/$checkpoint diffusion_models/$checkpoint 21057666992 75e7dbd540aaac8a145
 $comfy/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors 15687142551 35a88d51044231fe332301d7a62aa81e3f2cba62febeb446e2c1e3e0ef76f2c6
 $comfy/vae/minimax_h3_video_vae_int8_convrot.safetensors vae/minimax_h3_video_vae_int8_convrot.safetensors 2811065184 52a2c8c73583c86e4f41cdcce3a6ad0ea562987bc0bf3d60a0cef5f5c8e60c0e
 $comfy/vae/minimax_h3_audio_vae_fp32.safetensors vae/minimax_h3_audio_vae_fp32.safetensors 605254808 8e505d95dd1561d47abd43d4238fd40d9bb1ae9e147ed0a4cba778d76ae4db48
-$pih3/pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors loras/pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors 2192176240 486ec7a69badeafadc12876c6a45321f83dcbfb55775dd4f222e04657a3a9a5c
-$pih3/pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors loras/pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors 2192176240 107f17aa1b6e4e228f0fdfd7620090546c6b23fdc6a90d515a33dcfff7b7f3a6
+$pih3/$dwd_adapter loras/$dwd_adapter 2192176240 107f17aa1b6e4e228f0fdfd7620090546c6b23fdc6a90d515a33dcfff7b7f3a6
 EOF
 
 "$tela" doctor --models "$TELA_MODELS"
@@ -93,4 +93,5 @@ if [[ $mode == prepare ]]; then exit 0; fi
 
 exec "$tela" serve --models "$TELA_MODELS" --checkpoint "$TELA_MODELS/diffusion_models/$checkpoint" \
   --quant dit=int8 --quant text=nvfp4a8 --quant vae-video-dec=int8 \
-  --lora none --sampler euler --steps 8 --shift 12/3 --listen "$listen"
+  --lora none --dwd-adapter "$TELA_MODELS/loras/$dwd_adapter" \
+  --sampler piflow --cfg 1.0 --steps 4 --shift 12/3 --listen "$listen"

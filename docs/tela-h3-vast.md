@@ -1,6 +1,8 @@
 # Tela H3 on Vast.ai
 
-Use a Linux x86‑64 CUDA image with an NVIDIA `sm_120` GPU, such as an RTX 5060 or RTX 5090. The pinned Tela v0.4.34 release includes its CUDA 12.8 runtime libraries. The CUDA 13 image supplies the container environment, and the Vast host supplies the NVIDIA driver. Allow about 45.16 GB for downloads plus space for the image, cache, extracted release, and generated videos.
+Use a Linux x86‑64 CUDA image with an NVIDIA `sm_120` GPU, such as an RTX 5060 or RTX 5090. The pinned Tela v0.4.34 release includes its CUDA 12.8 runtime libraries. The CUDA 13 image supplies the container environment, and the Vast host supplies the NVIDIA driver.
+
+Set **Disk Space** to **70 GB** in the Vast instance search. The downloads total 42.97 GB, including a 613 MB Tela archive. The remaining space covers the container image, release extraction, cache, and initial video outputs.
 
 Paste this into the Vast **On-start Script** field. The script installs Tela and downloads the weights inside the instance. It runs `tela doctor` before launching the server in the foreground.
 
@@ -18,16 +20,16 @@ Tela listens on `127.0.0.1:8765` by default. Set `TELA_LISTEN` for a different p
 
 ## Weights and sampling
 
-The script installs six files totaling 44.55 GB.
+The script installs five weight files totaling 42.35 GB.
 
 | Component | Weights |
 | --- | --- |
 | DiT | OliviaRossi Sulphur3 / 10ErosMax / SingularityV2 TriPRISM TurboFusion, INT8 ConvRot |
 | Text encoder | Qwen3‑VL 32B NVFP4‑AWQ, `text=nvfp4a8` |
 | VAEs | MiniMax H3 Video INT8 ConvRot and Audio FP32 |
-| Adapters | Lakonik Pi‑H3 1.5 DWD INT8 ConvRot, 2‑step and 4‑step |
+| Adapter | Lakonik Pi‑H3 1.5 DWD INT8 ConvRot, 4‑step |
 
-The merge's model card recommends Euler at 8 steps with 12/3 video/audio shift. The script uses those settings by default. Tela's documented Pi‑H3 recipes use the official `minimax_h3_fl2va_pruned_int8_convrot.safetensors` base. Validate the OliviaRossi merge with each adapter before relying on either Pi‑H3 preset. For that test, send `sampler: "piflow"`, `cfg: 1.0`, `steps: 2` or `4`, and the matching `dwd_adapter` filename to `/v1/videos`. The DWD adapter decodes video directly, the Video VAE encodes image conditioning, and the Audio VAE decodes generated audio.
+The server starts with the OliviaRossi checkpoint and Pi‑H3 1.5 4‑step DWD adapter, using `piflow`, CFG `1.0`, and video/audio shift `12/3`. A default `/v1/videos` request inherits these settings. The DWD adapter decodes video directly, the Video VAE encodes image conditioning, and the Audio VAE decodes generated audio. This checkpoint and adapter combination still needs a GPU render on Vast.
 
 ## Completion webhook
 
