@@ -4,26 +4,14 @@
 
 #include <nlohmann/json.hpp>
 
-#include <algorithm>
 #include <cstdio>
 #include <exception>
 #include <utility>
 
 namespace h3::cli::webhook {
 
-constexpr std::size_t k_max_pending = 64, k_url_bytes_max = 2048;
+constexpr std::size_t k_max_pending = 64;
 constexpr char k_timeout_s[] = "5";
-
-bool valid_url(std::string_view url) noexcept {
-  if (url.size() > k_url_bytes_max ||
-      std::ranges::any_of(url, [](unsigned char c) { return c <= ' ' || c == 0x7f || c == '\\'; }))
-    return false;
-  if (url.starts_with("https://")) url.remove_prefix(8);
-  else if (url.starts_with("http://")) url.remove_prefix(7);
-  else return false;
-  const auto authority = url.substr(0, url.find_first_of("/?#"));
-  return !authority.empty() && authority.find('@') == std::string_view::npos;
-}
 
 void Queue::enqueue(std::string url, std::string_view id, const char* status) noexcept {
   try {

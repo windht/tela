@@ -1268,10 +1268,7 @@ class ApiRouter {
     try {
       const nlohmann::json j = detail::parse_request_fields(req, work_dir_, seq_, uploaded_refs, mask_path, owned_inputs);
       const detail::JsonReader r{j};
-      if (auto url = r.opt_str("webhook", "an HTTP or HTTPS URL")) {
-        if (!webhook::valid_url(*url)) throw BadRequest("'webhook' must be a valid HTTP or HTTPS URL", "webhook");
-        webhook_url = std::move(*url);
-      }
+      webhook_url = r.opt_str("webhook", "a string").value_or("");
       job.prompt = r.req_str("prompt", "string");
       detail::parse_common_sampling(r, job);
       detail::parse_media_fields(r, job);

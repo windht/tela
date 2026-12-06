@@ -9,8 +9,6 @@
 
 namespace h3::cli::webhook {
 
-bool valid_url(std::string_view url) noexcept;
-
 class Queue {
  public:
   void enqueue(std::string url, std::string_view id, const char* status) noexcept;
